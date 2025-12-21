@@ -15,6 +15,8 @@ Imagine you have a 100-page report and need to find specific information. Instea
 
 **Simple as that!** ✨
 
+🎥 **Demo Video:** https://youtu.be/__rRalRWk_o
+
 ---
 
 ## 💡 Why I Built This
