@@ -1,224 +1,409 @@
+
 import streamlit as st
-from langchain_community.document_loaders import PyPDFLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain.chains.retrieval_qa.base import RetrievalQA
-from langchain.prompts import PromptTemplate
-from langchain_community.llms import Ollama
+import re
 import tempfile
 import os
 
-# ============================================
-# Setup Page
-# ============================================
-st.set_page_config(page_title="PDF Q&A", page_icon="📚")
-st.markdown("""
-<style>
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.embeddings import Embeddings
+from langchain_core.prompts import PromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_ollama import OllamaLLM
+from rank_bm25 import BM25Okapi
 
-/* ===== App Background ===== */
-.stApp {
-    background: linear-gradient(135deg, #f8fafc, #eef2ff);
-    color: #0f172a;
-}
 
-/* ===== Sidebar ===== */
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #e0e7ff, #f8fafc);
-}
+class HarrierFinanceEmbeddings(Embeddings):
+    """Use Harrier's retrieval instruction for queries, not document chunks."""
 
-/* ===== Titles & Headers ===== */
-h1, h2, h3 {
-    color: #1e40af;
-}
+    def __init__(self, model):
+        self.model = model
 
-/* ===== Normal Text ===== */
-p, span, label, div {
-    color: #0f172a !important;
-}
+    def embed_documents(self, texts):
+        return self.model.embed_documents(texts)
 
-/* ===== Text Input ===== */
-input {
-    background-color: #ffffff !important;
-    color: #0f172a !important;
-    border: 1px solid #c7d2fe;
-    border-radius: 8px;
-}
+    def embed_query(self, text):
+        instruction = (
+            "Given a financial question, retrieve document passages that contain "
+            "the information needed to answer it."
+        )
+        return self.model.embed_query(f"Instruct: {instruction}\nQuery: {text}")
 
-/* ===== Buttons ===== */
-button {
-    background: linear-gradient(90deg, #4f46e5, #6366f1) !important;
-    color: white !important;
-    border-radius: 10px;
-    font-weight: 600;
-    border: none;
-}
-
-/* ===== Success Box ===== */
-.stAlert.success {
-    background-color: #ecfdf5;
-    color: #065f46;
-}
-
-/* ===== Info Box ===== */
-.stAlert.info {
-    background-color: #eff6ff;
-    color: #1e40af;
-}
-
-/* ===== Warning Box ===== */
-.stAlert.warning {
-    background-color: #fffbeb;
-    color: #92400e;
-}
-
-/* ===== Expander ===== */
-details {
-    background-color: #ffffff;
-    border: 1px solid #c7d2fe;
-    border-radius: 10px;
-    padding: 10px;
-}
-
-</style>
-""", unsafe_allow_html=True)
-
-st.title("📚 Simple PDF Q&A App (Ollama + phi3:mini )")
 
 # ============================================
-# Load Models and Cache 
+# Page Configuration
 # ============================================
-@st.cache_resource
-def load_models():
-    """Load Embedding model and Ollama LLM once"""
-    
-    # Embedding model (text → vectors)
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
-    )
-    
-    # Ollama LLM
-    llm = Ollama(
-    model="phi3:mini",
-    temperature=0.2
+
+st.set_page_config(
+    page_title="Financial Document Analyst",
+    page_icon="📊",
+    layout="wide"
 )
 
-    
+st.title("📊 Financial Document Analyst")
+st.caption("Upload a financial document and ask about revenue, profit, cash flow, debt or risks.")
+
+
+# ============================================
+# Custom CSS
+# ============================================
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #f7f9fa;
+    }
+
+    .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+    .stApp p, .stApp label,
+    .stApp [data-testid="stMarkdownContainer"],
+    .stApp [data-testid="stMarkdownContainer"] strong,
+    .stApp [data-testid="stWidgetLabel"] p {
+        color: #1c2b33;
+    }
+
+    [data-testid="stSidebar"] {
+        background-color: #102a38;
+    }
+
+    [data-testid="stSidebar"] h1,
+    [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3,
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+    [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
+        color: #ffffff !important;
+        font-weight: 700;
+    }
+
+    .stButton button {
+        width: 100%;
+        border-radius: 8px;
+        background-color: #0f6e56;
+        border: none;
+    }
+
+    .stButton button p {
+        color: #ffffff !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+
+# ============================================
+# Load Models
+# ============================================
+
+@st.cache_resource
+def load_models():
+
+    base_embeddings = HuggingFaceEmbeddings(
+        model_name="microsoft/harrier-oss-v1-270m",
+        model_kwargs={"trust_remote_code": True},
+        encode_kwargs={"batch_size": 16, "normalize_embeddings": True}
+    )
+    embeddings = HarrierFinanceEmbeddings(base_embeddings)
+
+    llm = OllamaLLM(
+        model="phi3:mini",
+        temperature=0
+    )
+
     return embeddings, llm
 
-# Load models
-with st.spinner("Loading AI models..."):
-    embeddings, llm = load_models()
+
+embeddings, llm = load_models()
+
 
 # ============================================
 # Session State
 # ============================================
+
 if "vectorstore" not in st.session_state:
     st.session_state.vectorstore = None
 
+if "bm25" not in st.session_state:
+    st.session_state.bm25 = None
+
+if "chunks" not in st.session_state:
+    st.session_state.chunks = None
+
+
 # ============================================
-# Upload PDF
+# Hybrid Search - RRF
 # ============================================
+
+def hybrid_search(question, vectorstore, bm25, chunks, k=8):
+
+    #  FAISS Semantic Search
+    semantic_results = vectorstore.similarity_search(
+        question,
+        k=k
+    )
+
+    #  BM25 Keyword Search
+    tokenized_question = re.findall(
+        r"\b\w+\b",
+        question.lower()
+    )
+
+    bm25_scores = bm25.get_scores(tokenized_question)
+
+    bm25_indices = sorted(
+        range(len(bm25_scores)),
+        key=lambda i: bm25_scores[i],
+        reverse=True
+    )[:k]
+
+    bm25_results = [
+        chunks[i] for i in bm25_indices
+    ]
+
+    #  Reciprocal Rank Fusion
+    rrf_scores = {}
+    documents = {}
+
+    def get_doc_key(doc):
+        return (
+            doc.metadata.get("source"),
+            doc.metadata.get("page"),
+            doc.page_content
+        )
+
+    # Add FAISS rankings
+    for rank, doc in enumerate(semantic_results, start=1):
+
+        key = get_doc_key(doc)
+
+        documents[key] = doc
+
+        rrf_scores[key] = (
+            rrf_scores.get(key, 0) + 1 / (60 + rank)
+        )
+
+    # Add BM25 rankings
+    for rank, doc in enumerate(bm25_results, start=1):
+
+        key = get_doc_key(doc)
+
+        documents[key] = doc
+
+        rrf_scores[key] = (
+            rrf_scores.get(key, 0) + 1 / (60 + rank)
+        )
+
+    # Sort by Combined RRF Scores
+    ranked_keys = sorted(
+        rrf_scores,
+        key=rrf_scores.get,
+        reverse=True
+    )
+
+    # Return Top K Documents
+    return [
+        documents[key]
+        for key in ranked_keys[:k]
+    ]
+
+
+# ============================================
+# Setup Page - Upload and Process PDF
+# ============================================
+
 st.sidebar.header("📤 Upload PDF")
-uploaded_file = st.sidebar.file_uploader("Choose PDF", type="pdf")
+
+uploaded_file = st.sidebar.file_uploader(
+    "Upload your PDF file",
+    type=["pdf"]
+)
 
 if uploaded_file and st.sidebar.button("Process PDF"):
-    with st.spinner("Reading PDF..."):
-        
-        # Save PDF temporarily (PyPDFLoader needs file path)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(uploaded_file.read())
-            tmp_path = tmp.name
-        
-        # Load PDF
-        loader = PyPDFLoader(tmp_path)
-        documents = loader.load()
-        
-        # Split text into chunks
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=350,
-            chunk_overlap=100
-        )
-        chunks = splitter.split_documents(documents)
-        
-        # Create vector database
-        vectorstore = FAISS.from_documents(chunks, embeddings)
-        st.session_state.vectorstore = vectorstore
-        
-        # Cleanup temp file
-        os.unlink(tmp_path)
-        
-        st.sidebar.success(f"✅ PDF processed! ({len(chunks)} chunks)")
+
+    temp_file_path = None
+
+    try:
+        with st.spinner("Processing PDF..."):
+
+            # Save uploaded PDF temporarily
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".pdf"
+            ) as temp_file:
+
+                temp_file.write(uploaded_file.getvalue())
+                temp_file_path = temp_file.name
+
+            # Load PDF
+            loader = PyPDFLoader(temp_file_path)
+            documents = loader.load()
+
+            # Split PDF into chunks
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=800,
+                chunk_overlap=150
+            )
+
+            chunks = splitter.split_documents(documents)
+
+            # Build the index in batches so memory use stays bounded for
+            # longer PDFs and larger embedding models.
+            if not chunks:
+                raise ValueError("No readable text was found in this PDF.")
+
+            batch_size = 16
+            vectorstore = FAISS.from_documents(chunks[:batch_size], embeddings)
+            progress = st.progress(min(batch_size, len(chunks)) / len(chunks), text="Embedding PDF chunks...")
+
+            for start in range(batch_size, len(chunks), batch_size):
+                batch = chunks[start:start + batch_size]
+                vectorstore.add_documents(batch)
+                progress.progress(
+                    min(start + len(batch), len(chunks)) / len(chunks),
+                    text=f"Embedding PDF chunks... {min(start + len(batch), len(chunks))}/{len(chunks)}"
+                )
+
+            progress.empty()
+
+            st.session_state.vectorstore = vectorstore
+
+            # Create BM25 Index
+            tokenized_chunks = [
+                re.findall(
+                    r"\b\w+\b",
+                    chunk.page_content.lower()
+                )
+                for chunk in chunks
+            ]
+
+            bm25 = BM25Okapi(tokenized_chunks)
+
+            st.session_state.bm25 = bm25
+            st.session_state.chunks = chunks
+
+        st.success("PDF processed successfully!")
+
+        st.write(f"Total pages: {len(documents)}")
+        st.write(f"Total chunks: {len(chunks)}")
+
+    except Exception as e:
+
+        st.error(f"Error processing PDF: {e}")
+
+    finally:
+
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
+
 
 # ============================================
 # Ask Questions
 # ============================================
-if st.session_state.vectorstore:
-    
-    question = st.text_input("💬 Ask your question:")
-    
-    if st.button("Get Answer") and question:
-        with st.spinner("Finding answer..."):
+
+st.header("💬 Ask Questions")
+
+if st.session_state.vectorstore is not None:
+
+    question = st.text_input(
+        "💬 Ask your question:"
+    )
+
+    if st.button("Get Answer"):
+
+        if question.strip():
+
             try:
-                # Strict prompt to prevent hallucination
-                custom_prompt = PromptTemplate(
-                    input_variables=["context", "question"],
-                    template="""
-You MUST answer ONLY using the context below.
+                with st.spinner("Searching and generating answer..."):
 
-<context>
-{context}
-</context>
+                    #  Hybrid Search (FAISS + BM25 + RRF)
+                    source_documents = hybrid_search(
+                        question=question,
+                        vectorstore=st.session_state.vectorstore,
+                        bm25=st.session_state.bm25,
+                        chunks=st.session_state.chunks,
+                        k=8
+                    )
 
-Rules:
-- If the answer is not explicitly stated in the context, say:
-  "I don't know based on the document."
-- Do NOT add external knowledge.
-- Be concise and factual.
+                    # Prepare Context
+                    context = "\n\n".join(
+                        doc.page_content
+                        for doc in source_documents
+                    )
 
-Question:
-{question}
+                    #  Custom Prompt
+                    custom_prompt = PromptTemplate(
+                        input_variables=["context", "question"],
+                        template="""
+                        You are a Financial Document Analyst. Answer user questions using only the information available in the retrieved context.
 
-Final Answer:
-"""
-                )
+                        Instructions:
+                        Identify and explain relevant financial information, including revenue, expenses, profit, losses, assets, liabilities, and cash flow.
+                        Report financial figures, dates, percentages, and currencies accurately, preserving their original units.
+                        When comparing financial data, clearly identify the reporting periods.
+                        Do not invent figures, make assumptions, or use external knowledge.
+                        If the retrieved context does not contain sufficient information, clearly state that the answer is unavailable in the extracted text.
+                        Keep answers clear, concise, and professionally structured.
 
-                qa = RetrievalQA.from_chain_type(
-                    llm=llm,
-                    chain_type="stuff",
-                    retriever=st.session_state.vectorstore.as_retriever(
-                        search_kwargs={"k": 2}
-                    ),
-                    chain_type_kwargs={"prompt": custom_prompt},
-                    return_source_documents=True
-                )
+                
+                        Context:
+                        {context}
 
-                result = qa.invoke({"query": question})
+                        Question:
+                        {question}
 
-                # Safe answer cleanup
-                raw_answer = result["result"].strip()
-                if "Final Answer:" in raw_answer:
-                    final_answer = raw_answer.split("Final Answer:")[-1].strip()
-                else:
-                    final_answer = raw_answer
+                        Answer:
+                        """
+                    )
 
-                if final_answer:
-                    st.success("Answer:")
-                    st.write(final_answer)
-                else:
-                    st.warning("⚠️ No clear answer found. Try rephrasing the question.")
+                    # Create LLM Chain
+                    qa = (
+                        custom_prompt
+                        | llm
+                        | StrOutputParser()
+                    )
 
+                    #  Generate Answer
+                    result = qa.invoke({
+                        "context": context,
+                        "question": question
+                    })
+
+                # Display Answer
+                st.subheader("Answer")
+                st.write(result)
+
+                # Display Sources
                 with st.expander("Sources"):
-                    for i, doc in enumerate(result["source_documents"]):
-                        st.text(
-                            f"Source {i+1}:\n{doc.page_content[:200]}..."
+
+                    for i, doc in enumerate(source_documents):
+
+                        st.markdown(f"**Source {i + 1}**")
+
+                        st.write(
+                            "Page:",
+                            doc.metadata.get("page", "Unknown") + 1
+                            if isinstance(doc.metadata.get("page"), int)
+                            else "Unknown"
                         )
 
+                        st.write(
+                            "Content:",
+                            doc.page_content
+                        )
+
+                        st.divider()
+
             except Exception as e:
-                st.error(f"Error: {e}")
+
+                st.error(f"Error generating answer: {e}")
+
+        else:
+
+            st.warning("Please enter a question.")
 
 else:
-    st.info("👈 Please upload a PDF to begin.")
 
-st.sidebar.markdown("---")
-st.sidebar.caption("Built with Ollama + phi3:mini + FAISS")
+    st.info("Please upload and process a PDF first.")
